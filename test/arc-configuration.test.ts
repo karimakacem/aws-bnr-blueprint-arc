@@ -1,4 +1,4 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// Copyright 2026 Karim Akacem
 // SPDX-License-Identifier: Apache-2.0
 //
 // Runs inside an aws-blockchain-node-runners checkout with this blueprint
@@ -10,7 +10,7 @@ import { ConfigurationLoader } from '../../lib/core/configuration-loader';
 import { DeploymentMode } from '../../lib/interfaces/enums';
 
 const BLUEPRINT = path.join(process.cwd(), 'node_modules', 'aws-bnr-blueprint-arc');
-const CONFIG = 'arc-execution-0.8.1-arc-consensus-0.8.1-full.yml';
+const CONFIG = 'arc-execution-0.9.0-arc-consensus-0.9.0-full.yml';
 const SAMPLES: Array<{ file: string; network: string; mode: DeploymentMode }> = [
     { file: '.env-testnet-arc-execution-arc-consensus-full', network: 'testnet', mode: DeploymentMode.SINGLE_NODE },
     { file: '.env-mainnet-arc-execution-arc-consensus-full', network: 'mainnet', mode: DeploymentMode.SINGLE_NODE },
@@ -121,9 +121,80 @@ describe('Arc Protocol Configuration', () => {
         });
     });
 
+    describe('Arc v0.9.0 command lines', () => {
+        const compose = () => fs.readFileSync(path.join(BLUEPRINT, 'configurations', CONFIG), 'utf8');
+
+        it('should not pass flags v0.9.0 removed', () => {
+            // A node started with any of these fails to parse its command line.
+            ['--execution-persistence-backpressure', '--rpc.forwarder', '--eth-rpc-endpoint', '--execution-endpoint', '--execution-jwt'].forEach(flag => {
+                expect(compose()).not.toMatch(new RegExp(`^\\s*- ${flag.replace(/\./g, '\\.')}\\b`, 'm'));
+            });
+        });
+
+        it('should relay transactions with failover and serve Arc RPC from the local CL', () => {
+            expect(compose()).toContain('- --arc.tx.relays=${ARC_TX_RELAYS}');
+            expect(compose()).toContain('- --arc-rpc-upstream-url=http://127.0.0.1:31000');
+        });
+
+        it('should connect the CL to the EL over IPC only', () => {
+            expect(compose()).toContain('- --eth-socket=/run/arc/reth.ipc');
+            expect(compose()).toContain('- --execution-socket=/run/arc/auth.ipc');
+        });
+
+        it('should refuse the removed ARC_RPC_FORWARDER setting', () => {
+            const nodeSh = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'node.sh'), 'utf8');
+
+            expect(nodeSh).toMatch(/if \[ -n "\$\{ARC_RPC_FORWARDER:-\}" \]; then[\s\S]*?exit 1/);
+        });
+    });
+
+    describe('Hardening', () => {
+        const nodeSh = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'node.sh'), 'utf8');
+
+        it('should give the EL time to write its blocks and keep needrestart away from it', () => {
+            const compose = fs.readFileSync(path.join(BLUEPRINT, 'configurations', CONFIG), 'utf8');
+
+            // Arc v0.9.0 needs at least 25 s; the service stop must outlast the grace period.
+            expect(compose).toMatch(/stop_grace_period: 5m/);
+            expect(Number(nodeSh.match(/^TimeoutStopSec=(\d+)$/m)![1])).toBeGreaterThan(300);
+            expect(nodeSh).toContain('$nrconf{override_rc}{qr(^node\\.service$)} = 0;');
+        });
+
+        it('should keep fixed ports instead of overrides the security group ignores', () => {
+            const files = ['user-data/node.sh', 'README.md', `configurations/${CONFIG}`, ...fs.readdirSync(path.join(BLUEPRINT, 'samples')).map(f => `samples/${f}`)];
+            files.forEach(f => {
+                expect(fs.readFileSync(path.join(BLUEPRINT, f), 'utf8')).not.toMatch(/ARC_(RPC|WS)_PORT/);
+            });
+        });
+    });
+
+    describe('Sync checker', () => {
+        it('should report c1 metrics to the CWAgent namespace', () => {
+            const src = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'syncchecker.sh'), 'utf8');
+
+            expect(src).toContain('--namespace "CWAgent"');
+            expect(src).toContain('put_metric c1_block_height');
+            expect(src).toContain('put_metric c1_blocks_behind');
+        });
+    });
+
+    describe('Authorship', () => {
+        it('should not carry an Amazon copyright header in any shipped or test file', () => {
+            const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap(e =>
+                e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
+            const files = ['configurations', 'samples', 'user-data'].flatMap(d => walk(path.join(BLUEPRINT, d)));
+
+            files.push(__filename);
+            const amazonHeader = new RegExp(['Copyright', 'Amazon'].join(' '));
+            files.forEach(f => {
+                expect(fs.readFileSync(f, 'utf8')).not.toMatch(amazonHeader);
+            });
+        });
+    });
+
     describe('Blueprint files', () => {
         it('should ship the required files', () => {
-            ['package.json', 'README.md', 'user-data/node.sh', 'user-data/common/prepare-arc.sh'].forEach(f => {
+            ['package.json', 'README.md', 'user-data/node.sh', 'user-data/syncchecker.sh', 'user-data/common/prepare-arc.sh'].forEach(f => {
                 expect(fs.existsSync(path.join(BLUEPRINT, f))).toBe(true);
             });
         });

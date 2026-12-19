@@ -39,10 +39,10 @@ healthy nodes. Suitable for production RPC serving.
 
 | Option | Value |
 |---|---|
-| Clients | `arc-execution` + `arc-consensus` `0.8.1` (`docker.cloudsmith.io/circle/arc-network/*`) |
+| Clients | `arc-execution` + `arc-consensus` `0.9.0` (`docker.cloudsmith.io/circle/arc-network/*`) |
 | Networks | `mainnet` (5042), `testnet` (5042002) |
 | Deployment modes | `single-node`, `ha-nodes` |
-| Default configuration | `arc-execution-0.8.1-arc-consensus-0.8.1-full.yml` |
+| Default configuration | `arc-execution-0.9.0-arc-consensus-0.9.0-full.yml` |
 
 ## Infrastructure Requirements
 
@@ -70,7 +70,7 @@ healthy nodes. Suitable for production RPC serving.
 ### Step 1: Configure Environment
 
 ```bash
-cp blueprints/arc/samples/.env-testnet-arc-execution-arc-consensus-full .env
+cp node_modules/aws-bnr-blueprint-arc/samples/.env-testnet-arc-execution-arc-consensus-full .env
 # Edit AWS_ACCOUNT_ID and AWS_REGION
 ```
 
@@ -127,9 +127,12 @@ All are optional; defaults come from Arc's
 |---|---|---|
 | `BC_NETWORK` | `mainnet` or `testnet` | — |
 | `ARC_FOLLOW_ENDPOINTS` | Space-separated relay endpoints, each `https://host,wss=host` | Circle's public relays for the network |
-| `ARC_RPC_FORWARDER` | Where submitted transactions are forwarded for broadcast | `https://rpc.<network>.arc.io/` |
-| `ARC_RPC_PORT` | JSON-RPC port | `8545` |
-| `ARC_WS_PORT` | WebSocket port | `8546` |
+| `ARC_TX_RELAYS` | Comma-separated relays that broadcast submitted transactions, tried in order with failover | Circle's four public relays for the network |
+
+The ports are fixed: 8545 (JSON-RPC) and 8546 (WebSocket). The security group
+and the HA health check take them from `package.json`. `ARC_RPC_FORWARDER` was
+replaced by `ARC_TX_RELAYS` in Arc v0.9.0; `node.sh` stops with an error if it
+is still set.
 
 The EL exposes `eth,net,web3,rpc` with `--public-api`, which hides
 pending-transaction RPCs. Change the namespaces in the configuration file if
@@ -137,21 +140,25 @@ you need `txpool`, `debug` or `trace` on a private node.
 
 ## Snapshots
 
-Arc cannot sync from genesis. Circle publishes a matched EL + CL snapshot pair
-for each network about every four hours at
+Arc cannot sync from genesis. Circle publishes execution-layer snapshots for
+each network about every four hours at
 [snapshots.arc.network](https://snapshots.arc.network). On the first start,
 `user-data/common/prepare-arc.sh` runs `arc-snapshots download
---el-profile=full` from the execution image, which picks the newest complete
-pair, downloads it and extracts it into `/data/arc`. It then writes
-`/data/.arc-snapshot-restored` and never downloads again on that volume.
+--el-profile=full` from the execution image, which picks the newest snapshot,
+downloads it and extracts it into `/data/arc/execution`. Since Arc v0.9.0 the
+`full` profile restores the execution layer only: the consensus layer, which
+runs with `--full`, starts from an empty store and adopts the execution tip.
+`prepare-arc.sh` then writes `/data/.arc-snapshot-restored` and never
+downloads again on that volume.
 
 Upstream's Docker Compose file re-runs the download on every start, which
 re-downloads the whole execution layer whenever a newer snapshot has been
 published. The sentinel avoids that. To force a fresh restore, stop the node
 and remove the sentinel.
 
-A failed download is retried twice with `--force`, which rebuilds both layers
-from scratch.
+A failed download is retried twice with `--force`, which rebuilds the
+execution layer and resets the consensus home. The node's key
+(`config/priv_validator_key.json`) is kept.
 
 `SNAPSHOT_ENABLED` (the framework's own S3 snapshot restore) stays `"false"`.
 
@@ -164,8 +171,12 @@ from scratch.
   `sudo systemctl restart node` (the retry uses `--force`).
 - **Block number stays at `0x0`:** check `sudo docker logs consensus` for relay
   connection errors, and that the IPC sockets exist in `/data/arc/run`.
-- **High EL memory during catch-up:** lower
-  `--execution-persistence-backpressure-threshold` in the configuration file.
+- **High EL memory during catch-up:** since Arc v0.9.0 the execution layer
+  throttles itself; lower `--engine.persistence-backpressure-threshold`
+  (default 16) on the execution service in the configuration file.
+- **Sync panels empty:** `user-data/syncchecker.sh` reports `c1_block_height`
+  and `c1_blocks_behind` to the `CWAgent` namespace every minute, comparing
+  the EL with Circle's public RPC. Check `sudo journalctl -u syncchecker -n 20`.
 - **Health check failures (HA):** the ALB checks RPC port 8545. A node still
   restoring its snapshot is unhealthy until the EL starts.
 
@@ -178,14 +189,23 @@ older versions stop following the chain. Watch the
 [arc-node releases](https://github.com/circlefin/arc-node/releases) and the
 [run-a-node guide](https://docs.arc.io/arc/tutorials/run-an-arc-node).
 
-- **Upgrade the clients:** bump both image tags in the configuration file
-  (rename it to the new version) via the `@version-update` workflow, then
-  redeploy. EL and CL must always run the same release.
+- **Upgrade the clients:** run `scripts/bump.sh` with both images (see
+  [Maintenance](#maintenance)), then redeploy. EL and CL must always run the
+  same release.
+- **v0.9.0 migrates the databases** of both layers on first start, with no
+  resync. After that, v0.8.x cannot open them, so roll back only from a backup
+  or a fresh volume.
 - **Breaking storage changes:** read the release's `BREAKING_CHANGES.md`. When
   a release needs a data migration, the simplest path is a fresh volume, which
   restores the newest snapshot.
 - **Rolling updates (HA):** replace instances one at a time through the Auto
   Scaling Group so RPC capacity is preserved.
+- **Host OS updates:** Ubuntu's unattended-upgrades still installs security
+  updates, but `needrestart` is told to leave `node.service` alone, because
+  the containers ship their own libraries. A kernel update needs a reboot you
+  schedule yourself.
+- **Stopping the node:** `systemctl stop node` waits up to 5.5 minutes, so the
+  execution layer can write its in-memory blocks to disk.
 
 ## Cost Optimization
 
@@ -227,7 +247,8 @@ with `--disable-discovery`, as Arc's docs require.
 
 ## Support
 
-Open an issue in the [aws-blockchain-node-runners](https://github.com/aws-samples/aws-blockchain-node-runners) repository.
+Open an issue in [this repository](https://github.com/karimakacem/aws-bnr-blueprint-arc/issues).
+For framework issues, use [aws-blockchain-node-runners](https://github.com/aws-samples/aws-blockchain-node-runners).
 
 ## Maintenance
 
