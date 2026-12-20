@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# Copyright 2026 Karim Akacem
 # SPDX-License-Identifier: Apache-2.0
 
 # Arc node initialization (Docker Pattern B).
@@ -7,7 +7,7 @@
 # Protocol-level setup only. Client images and runtime flags live in the
 # docker-compose configuration (/opt/blueprints/configurations/$CLIENT_CONFIG).
 # This script fills in the per-network values (chain name, relay endpoints,
-# transaction forwarder), prepares /data/arc, and installs the "node" service.
+# transaction relays), prepares /data/arc, and installs the "node" service.
 #
 # Arc cannot sync from genesis: every node bootstraps from a Circle-published
 # snapshot (https://snapshots.arc.network). The restore and the one-time CL key
@@ -33,16 +33,16 @@ fi
 # --- Per-network defaults (https://docs.arc.io/arc/references/node-requirements) ---
 # Relay endpoints are Circle's public, keyless follow endpoints. Override with
 # ARC_FOLLOW_ENDPOINTS (space-separated "https://host,wss=host" entries) and
-# ARC_RPC_FORWARDER if needed.
+# ARC_TX_RELAYS (comma-separated https URLs) if needed.
 case "$BC_NETWORK" in
     mainnet)
         ARC_CHAIN="arc-mainnet"
-        DEFAULT_FORWARDER="https://rpc.mainnet.arc.io/"
+        DEFAULT_RELAYS="https://rpc.mainnet.arc.io,https://rpc.drpc.mainnet.arc.io,https://rpc.blockdaemon.mainnet.arc.io,https://rpc.quicknode.mainnet.arc.io"
         DEFAULT_FOLLOW="https://rpc.mainnet.arc.io,wss=rpc.mainnet.arc.io https://rpc.drpc.mainnet.arc.io,wss=rpc.drpc.mainnet.arc.io https://rpc.blockdaemon.mainnet.arc.io,wss=rpc.blockdaemon.mainnet.arc.io/websocket https://rpc.quicknode.mainnet.arc.io,wss=rpc.quicknode.mainnet.arc.io"
         ;;
     testnet)
         ARC_CHAIN="arc-testnet"
-        DEFAULT_FORWARDER="https://rpc.testnet.arc.io/"
+        DEFAULT_RELAYS="https://rpc.testnet.arc.io,https://rpc.drpc.testnet.arc.io,https://rpc.blockdaemon.testnet.arc.io,https://rpc.quicknode.testnet.arc.io"
         DEFAULT_FOLLOW="https://rpc.testnet.arc.io,wss=rpc.testnet.arc.io https://rpc.drpc.testnet.arc.io,wss=rpc.drpc.testnet.arc.io https://rpc.blockdaemon.testnet.arc.io,wss=rpc.blockdaemon.testnet.arc.io/websocket"
         ;;
     *)
@@ -50,10 +50,16 @@ case "$BC_NETWORK" in
         exit 1
         ;;
 esac
-ARC_RPC_FORWARDER="${ARC_RPC_FORWARDER:-$DEFAULT_FORWARDER}"
+ARC_TX_RELAYS="${ARC_TX_RELAYS:-$DEFAULT_RELAYS}"
 ARC_FOLLOW_ENDPOINTS="${ARC_FOLLOW_ENDPOINTS:-$DEFAULT_FOLLOW}"
-ARC_RPC_PORT="${ARC_RPC_PORT:-8545}"
-ARC_WS_PORT="${ARC_WS_PORT:-8546}"
+if [ -n "${ARC_RPC_FORWARDER:-}" ]; then
+    echo "ERROR: ARC_RPC_FORWARDER was replaced by ARC_TX_RELAYS (comma-separated relay URLs) in Arc v0.9.0" >&2
+    exit 1
+fi
+if ! printf '%s' "$ARC_TX_RELAYS" | grep -qE '^https://[A-Za-z0-9.-]+(/[^,]*)?(,https://[A-Za-z0-9.-]+(/[^,]*)?)*$'; then
+    echo "ERROR: ARC_TX_RELAYS must be comma-separated https:// URLs (got '$ARC_TX_RELAYS')" >&2
+    exit 1
+fi
 
 # --- EC2 internal IP (RPC/WS bind here, never 0.0.0.0) ---
 TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
@@ -125,7 +131,7 @@ done
 # Replace the whole "- ${ARC_FOLLOW_ENDPOINTS}" placeholder item (keeps YAML
 # indentation exact; the item form keeps the template itself valid YAML).
 sed -i "s|^[[:space:]]*- \${ARC_FOLLOW_ENDPOINTS}\$|${FOLLOW_LINES%\\n}|" "$COMPOSE"
-sed -i "s|\${ARC_CHAIN}|${ARC_CHAIN}|g; s|\${ARC_RPC_FORWARDER}|${ARC_RPC_FORWARDER}|g; s|\${EC2_INTERNAL_IP}|${EC2_INTERNAL_IP}|g; s|\${ARC_RPC_PORT}|${ARC_RPC_PORT}|g; s|\${ARC_WS_PORT}|${ARC_WS_PORT}|g" "$COMPOSE"
+sed -i "s|\${ARC_CHAIN}|${ARC_CHAIN}|g; s|\${ARC_TX_RELAYS}|${ARC_TX_RELAYS}|g; s|\${EC2_INTERNAL_IP}|${EC2_INTERNAL_IP}|g" "$COMPOSE"
 if grep -qE '^[^#]*\$\{' "$COMPOSE"; then
     echo "ERROR: unsubstituted placeholders left in $COMPOSE:" >&2
     grep -nE '^[^#]*\$\{' "$COMPOSE" >&2
@@ -166,7 +172,9 @@ done
 
 # --- systemd service: name MUST be "node" ---
 # ExecStartPre restores the snapshot once (can take an hour or more on
-# testnet), hence TimeoutStartSec=0.
+# testnet), hence TimeoutStartSec=0. `docker compose down` waits for each
+# container's stop_grace_period (5 minutes for the execution layer, which
+# writes in-memory blocks to disk on SIGTERM), so systemd must wait longer.
 cat > /etc/systemd/system/node.service <<EOF
 [Unit]
 Description=Arc Node (${ARC_CHAIN})
@@ -183,6 +191,7 @@ WorkingDirectory=/home/bcuser/arc-node
 EnvironmentFile=/etc/cdk_environment
 EnvironmentFile=/home/bcuser/arc-node/arc.env
 TimeoutStartSec=0
+TimeoutStopSec=330
 ExecStartPre=/home/bcuser/arc-node/prepare-arc.sh
 ExecStart=/usr/bin/docker compose -f ${COMPOSE} up -d
 ExecStop=/usr/bin/docker compose -f ${COMPOSE} down
@@ -192,6 +201,17 @@ RestartSec=60
 [Install]
 WantedBy=multi-user.target
 EOF
+
+# Ubuntu's needrestart restarts every service that uses an upgraded library
+# after unattended-upgrades (libc6, dbus...). Leave node.service to the
+# operator; the containers run their own libraries.
+if [ -d /etc/needrestart ]; then
+    mkdir -p /etc/needrestart/conf.d
+    cat > /etc/needrestart/conf.d/50-arc-node.conf <<'NEEDRESTART_EOF'
+# Written by the Arc blueprint (user-data/node.sh).
+$nrconf{override_rc}{qr(^node\.service$)} = 0;
+NEEDRESTART_EOF
+fi
 
 systemctl daemon-reload
 systemctl enable node.service

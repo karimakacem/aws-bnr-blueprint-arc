@@ -1,6 +1,6 @@
 {
   "name": "aws-bnr-blueprint-arc",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Arc node runner (Circle's stablecoin-native EVM L1; mainnet chainId 5042, testnet chainId 5042002) running arc-execution (Reth-based) and arc-consensus (Malachite-based) via Docker in follow mode",
   "license": "Apache-2.0",
   "repository": {
@@ -25,11 +25,11 @@
       "single-node",
       "ha-nodes"
     ],
-    "defaultConfiguration": "arc-execution-0.8.1-arc-consensus-0.8.1-full.yml",
+    "defaultConfiguration": "arc-execution-0.9.0-arc-consensus-0.9.0-full.yml",
     "availableConfigurations": [
       {
-        "name": "arc-execution-0.8.1-arc-consensus-0.8.1-full.yml",
-        "version": "0.8.1"
+        "name": "arc-execution-0.9.0-arc-consensus-0.9.0-full.yml",
+        "version": "0.9.0"
       }
     ],
     "BC_NETWORKS": [

@@ -1,13 +1,14 @@
 #!/bin/bash
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# Copyright 2026 Karim Akacem
 # SPDX-License-Identifier: Apache-2.0
 
 # One-time Arc node preparation, run as the node service's ExecStartPre.
 #
-# 1. Restore the Circle-published snapshot pair (EL + CL). Arc cannot sync
+# 1. Restore the Circle-published execution-layer snapshot. Arc cannot sync
 #    from genesis. arc-snapshots (shipped in the execution image) resolves the
-#    newest complete storage-v2 pair from https://snapshots.arc.network,
-#    downloads and extracts it. Upstream's compose re-runs it on every start,
+#    newest snapshot from https://snapshots.arc.network, downloads and extracts
+#    it. Since v0.9.0 the full profile restores the EL only; the CL (--full)
+#    starts from an empty store and adopts the EL tip. Upstream's compose re-runs it on every start,
 #    which re-downloads the whole EL whenever Circle publishes a newer snapshot
 #    (every ~4 h); the sentinel below makes it run exactly once per volume.
 # 2. Generate the CL network-identity key (idempotent; never overwritten).
